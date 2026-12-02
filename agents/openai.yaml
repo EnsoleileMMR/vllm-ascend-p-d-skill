@@ -1,0 +1,4 @@
+interface:
+  display_name: "vLLM 纯P、纯D与E2E压测"
+  short_description: "用 AISBench 搜索纯 P、纯 D 吞吐上限或时延达标点，支持固定矩阵和曲线"
+  default_prompt: "使用 $vllm-pd-aisbench，根据我的服务脚本和 TTFT、TPOT 目标测试纯 P、纯 D，输出每个用例的最佳已测点和曲线。"
