@@ -1,8 +1,18 @@
 # vllm-pd-aisbench｜自动化纯 P、纯 D 压测
 
-- **自动测纯 P、纯 D**，用现有 vLLM / vLLM-Ascend 启动脚本拉起或复用服务，在容器内用 AISBench 扫并发。
-- **不限时延做性能摸高**，纯 P 找最高实测 QPS，纯 D 找最高实测输出 token/s。
-- **卡 TTFT／TPOT 做达标测试**，纯 P 按 TTFT 上限、纯 D 按 TPOT 上限，各自选出达标的最高吞吐实测点。每个用例交付选点表、吞吐与时延曲线和原生日志。
+## 功能
+
+* **自动化压测**。基于现有 vLLM-Ascend E2E 启动脚本，使用内置的 `aisbench_auto_tools_prefix` 调用 AISBench，自动扫描纯 P、纯 D 并发。
+* **按需设置时延约束**。纯 P 支持 TTFT 上限，纯 D 支持 TPOT 上限，两项独立可选。设定上限时选取达标的最高吞吐实测点，**未设上限时选取最高吞吐实测点**。固定矩阵可按需启用稳态统计，默认使用 `default_perf`，启用后从原生 `aisbench.log` 查看 `Stage=stable` 指标。[稳态配置说明](references/task-format.md#稳态统计)
+* **按用例交付结果**。输出最高吞吐点、纯 P 推荐点、吞吐与时延曲线、CSV 汇总及逐点数据，并保留原生 `aisbench.log`。
+
+## 结果图展示
+
+示例为 16k 输入、1k 场景输出、前缀重复率为 0 的纯 P 测试结果。横轴为设置并发数，上图显示 QPS，下图显示 TTFT（ms），测点数值保留两位小数。绿色五角星标出推荐点，紫色三角形标出实测 QPS 最高点。
+<!-- 截图位置：16k–1k、prefix0 的纯 P 吞吐与 TTFT 曲线 -->
+
+以 4k–2k、16k–1k、64k–1k 和 128k–1k 四个前缀重复率为 0 的纯 P 用例为例，技能为每个用例生成性能曲线和逐点 CSV，并将各用例的最高实测 QPS 点及 90%／95% 推荐点统一写入汇总 CSV。
+<!-- 截图位置：四个纯 P 用例的汇总 CSV -->
 
 ## 安装
 
@@ -16,7 +26,7 @@ git clone https://github.com/EnsoleileMMR/vllm-ascend-p-d-skill.git ~/.codex/ski
 
 ## 怎么用
 
-提供 **服务器 IP、容器名、启动脚本路径**，再写明测什么用例和时延要求。在 Codex 调用 `$vllm-pd-aisbench`，把下面的占位内容换成实际信息即可。
+提供 **服务器 IP、容器名、启动脚本路径**，再写明测试用例和时延要求。将下面示例中的占位内容替换为实际信息。
 
 ```text
 使用 $vllm-pd-aisbench，测纯 P 无复用和纯 D。
@@ -29,9 +39,7 @@ git clone https://github.com/EnsoleileMMR/vllm-ascend-p-d-skill.git ~/.codex/ski
 
 > **部署怎么选**　已有 1P1D、3P1D 等 PD 分离部署可直接沿用。如果手上只有混部脚本却要测纯 P／纯 D，技能会先确认是否拆分、P/D 各用几张卡，以及实例和节点怎么分配。确认后可在工作目录准备 P、D、Proxy 启动脚本。保留混部时可选择 E2E。
 
-## 结果长什么样
-
-结果按用例保存性能曲线图、整理好的 CSV 和原生 `aisbench.log`，并在汇总表中标出每个用例的最高吞吐实测点和适用的推荐点，方便查看、截图和复核。
+## 结果目录
 
 结果按「时延目标 / 模式」归档。例如，平均 TTFT 上限 25 秒的结果在 `TTFT_25s/纯P/`，平均 TPOT 上限 50 ms 的结果在 `TPOT_50ms/纯D/`，性能摸高在 `不限时延/纯P/` 或 `不限时延/纯D/`。
 
@@ -46,26 +54,30 @@ git clone https://github.com/EnsoleileMMR/vllm-ascend-p-d-skill.git ~/.codex/ski
 └── vllm/                        # 服务启动脚本、依赖和实际运行的服务日志
 ```
 
-先看 `summary.csv` 找选点，再看 `plots/` 判断吞吐和时延如何随并发变化。需要复盘某个点时，从 `points.csv` 找到对应日志。
+先看 `summary.csv` 找最高点和推荐点，再看 `plots/` 判断吞吐和时延如何随并发变化。需要复盘某个点时，从 `points.csv` 找到对应日志。
 
-## 各模式的参数
+---
 
-| 测试模式 | P 端前缀缓存 | D 端前缀缓存 | `--dataset_type` | `--repeat_rate` | `--prefix_test` | 正式输出长度 |
+## 测试原理
+
+### 纯 P、纯 D 和 E2E 的参数
+
+| 测试模式 | P 端前缀缓存 | D 端前缀缓存 | `--dataset_type` | `--repeat_rate` | `--prefix_test` | 输出长度 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 纯 P 无复用 `pure_p_no_prefix` | `--no-enable-prefix-caching` | `--no-enable-prefix-caching` | `normal` | `0` | 省略 | 固定 `1` token |
-| 纯 P 有复用 `pure_p_prefix` | `--enable-prefix-caching` | `--no-enable-prefix-caching` | `prefix_cache` | 用户指定的正值，例如 `0.5` | 传入，执行前缀预热 | 固定 `1` token |
-| 纯 D `pure_d` | `--enable-prefix-caching` | `--no-enable-prefix-caching` | `prefix_cache` | 固定 `1.0` | 传入，执行前缀预热 | 用户指定，自适应至少 `2` token |
-| E2E `e2e` | 沿用服务配置 | 沿用服务配置 | 零重复用 `normal`，正重复用 `prefix_cache` | 用户指定 | 重复率大于 `0` 时传入 | 用户指定 |
+| 纯 P 无复用 | `--no-enable-prefix-caching` | `--no-enable-prefix-caching` | `normal` | `0` | 省略 | `1` token |
+| 纯 P 有复用 | `--enable-prefix-caching` | `--no-enable-prefix-caching` | `prefix_cache` | 用户指定，例如 `0.5` | 传入，执行前缀预热 | `1` token |
+| 纯 D | `--enable-prefix-caching` | `--no-enable-prefix-caching` | `prefix_cache` | 固定 `1.0` | 传入，执行前缀预热 | 用户指定 |
+| E2E | 沿用服务配置 | 沿用服务配置 | 零复用 `normal`，复用 `prefix_cache` | 用户指定 | 重复率大于 `0` 时传入 | 用户指定 |
 
-缓存开关以容器内 `vllm serve --help` 为准。关闭前缀缓存的参数随版本可能是 `--no-enable-prefix-caching` 或 `--disable-prefix-caching`。纯 D 的 `1.0` 是负载的前缀重复率，实际缓存命中率单独记录。[vLLM v0.10.2 CLI](https://docs.vllm.ai/en/v0.10.2/cli/serve.html) · [vLLM 稳定版 CLI](https://docs.vllm.ai/en/stable/cli/serve/)
+**自动扫并发**　按 `1、2、4、8…` 倍增，默认最多粗扫 11 档，有合适区间时最多做 3 次整数中点补测。纯 P 的首个 TTFT 超限点会结束粗扫。纯 D 遇到 TPOT 超限会继续扫，直到确认吞吐平台或用完预算；不限 TPOT 时直接从粗扫结果选点。纯 P 另给达到峰值 QPS 90% 和 95% 的推荐点，两档之间符合条件时最多再补 1 个点。
 
-## 测试过程
+缓存开关以容器内 `vllm serve --help` 为准。部分版本使用 `--disable-prefix-caching` 关闭前缀缓存。
 
 ### 1. 倍增粗扫，直到达到停止条件
 
 每个用例按 `1 → 2 → 4 → 8 → … → 1024` 提高设置并发，默认最多 **11 档**。自适应搜索不限请求速率，每档发送 `4 × 并发` 条正式请求。例如并发 32 发 128 条，前缀预热另计。
 
-| 何时停止粗扫 | 怎么判断 |
+| 何时停止倍增并发 | 怎么判断 |
 | --- | --- |
 | 观察到吞吐平台 | 最近连续 3 个粗扫点都有效，且 `(最高吞吐 − 最低吞吐) ÷ 最低吞吐 ≤ 5%`。纯 P 看 QPS，纯 D 看输出 token/s |
 | 纯 P 首次超出 TTFT 上限 | 首个有效超限点结束粗扫，并作为可能的二分上界 |
