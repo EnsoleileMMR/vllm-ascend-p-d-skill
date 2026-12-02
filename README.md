@@ -58,7 +58,7 @@ git clone https://github.com/EnsoleileMMR/vllm-ascend-p-d-skill.git ~/.codex/ski
 
 ---
 
-## 测试原理
+## 测试原理（从此处开始下面的内容可以不看）
 
 ### 纯 P、纯 D 和 E2E 的参数
 
