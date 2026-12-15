@@ -52,6 +52,6 @@ smoke_request.json 使用实际模型名、简单 messages、max_tokens=1（或�
 
 固定矩阵的原生 shell tee 管道可能掩盖 ais_bench 非零退出码，外层 completed 只表示进程返回 0。自适应任务在工作副本中传递管道退出状态，并据正式表验证请求和指标。健康丢失或设备异常时停止，保存已有原生日志，不自动重启。恢复跳过 completed；中断点已有日志时默认不覆盖，为复测新建轮次或 run。
 
-若 --num-warmups 不支持，先核对版本，只在工作副本做兼容修正并记录，不升级整个环境。继承模板 retry 等参数，不擅自改变。AISBench 默认使用 `default_perf`，用户明确要求时按 [稳态统计](task-format.md#稳态统计) 在固定矩阵任务中启用 `stable_stage`。
+若 --num-warmups 不支持，先核对版本，只在工作副本做兼容修正并记录，不升级整个环境。继承模板 retry 等参数，不擅自改变。AISBench 默认使用 `default_perf`，用户明确要求时按 [稳态统计](task-format.md#稳态统计) 在任务中启用 `stable_stage`，自适应搜索和固定矩阵均按并发数的 10 倍发正式请求。
 
 同种模式、长度和 prefix 的重复场景可能变成同一负载，prepare 去重。没有表或字段时 CSV 留空。固定矩阵只做汇总，自适应把所需字段缺失的点标成异常。异常点不自动重测。

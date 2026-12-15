@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+from urllib.parse import urlsplit
 from tempfile import TemporaryDirectory
 
 MODES = {'pure_p_no_prefix': '纯p', 'pure_p_prefix': '纯p',
@@ -101,8 +102,36 @@ def disable_log_copy(text):
     return result
 
 
-def adapt_native(text, adaptive):
+def instrument_draft_acceptance(text):
+    tree = ast.parse(text)
+    calls = []
+    for branch in ast.walk(tree):
+        if not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Name) or branch.test.id != 'prefix_test':
+            continue
+        for assignment, call in zip(branch.body, branch.body[1:]):
+            if (isinstance(assignment, ast.Assign)
+                    and ast.unparse(assignment.value) == 'generate_test_dataset(src_file_data, dst_dir)'
+                    and isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
+                    and ast.unparse(call.value.func) == 'subprocess.run'):
+                calls.append(call)
+    if len(calls) != 1:
+        raise ValueError('Cannot locate the formal pure D invocation for MTP metrics in the working copy')
+    call = calls[0]
+    lines = text.splitlines(keepends=True)
+    indent = ' ' * call.col_offset
+    start = call.lineno - 1
+    lines[start:call.end_lineno] = [
+        indent + 'from mtp_acceptance import measure_draft_acceptance\n',
+        indent + 'with measure_draft_acceptance(globals().get("D_POD_INFO", []), MODEL_NAME):\n',
+        *('    ' + line for line in lines[start:call.end_lineno]),
+    ]
+    return ''.join(lines)
+
+
+def adapt_native(text, adaptive, collect_draft_acceptance=False):
     text = disable_log_copy(text)
+    if collect_draft_acceptance:
+        text = instrument_draft_acceptance(text)
     key_line = '        tt = re.sub("api_key_for_replace", API_KEY, tt)'
     if key_line in text:
         text = text.replace(key_line, '''        key_expression = '__import__("os").environ.get("VLLM_BENCH_API_KEY", "")'
@@ -143,7 +172,7 @@ def search_plan(task, root):
     settings = task['search']
     if not isinstance(settings, dict):
         raise ValueError('search must be an object')
-    bounds = {'max_coarse_points': (11, 3, 12), 'max_halvings': (4, 0, 12),
+    bounds = {'max_coarse_points': (13, 3, 13), 'max_halvings': (4, 0, 12),
               'max_p_midpoints': (5, 0, 12), 'max_d_midpoints': (3, 0, 12),
               'max_p_concurrency_midpoints': (3, 0, 12),
               'max_p_recommendation_neighbors': (1, 0, 1)}
@@ -168,7 +197,7 @@ def search_plan(task, root):
     for mode in dict.fromkeys(task['modes']):
         for index, scenario in enumerate(task['scenarios'], 1):
             if 'data_num' in scenario:
-                raise ValueError('Adaptive scenarios always use concurrency × 4')
+                raise ValueError('Adaptive scenarios derive request counts from concurrency and the performance test mode')
             case_id = f's{index:03d}'
             kind = 'tpot' if mode == 'pure_d' else 'ttft'
             target = scenario.get(f'{kind}_ms')
@@ -201,8 +230,7 @@ def build_search_case(task, root, unit, stage, concurrency, rate):
                   'concurrency': [concurrency], 'request_rate': rate,
                   'data_num_rule': {'concurrency_multiplier': 4}, 'rounds': 1}
     prefix = Path('adaptive') / unit['case_id'] / unit['mode'] / stage
-    case, = build_cases(point_task, root, prefix)
-    case['config']['DEFAULT_PERFORMANCE_TEST'] = 'default_perf'
+    case, = build_cases(point_task, root, prefix, adaptive=True)
     case['argv'].extend(['--test_type', 'stream'])
     case['command'] = shlex.join(case['argv'])
     case.update(search_id=unit['case_id'], stage=stage, target_ms=unit['target_ms'],
@@ -210,7 +238,25 @@ def build_search_case(task, root, unit, stage, concurrency, rate):
     return case
 
 
-def build_cases(task, root, relative_prefix=None):
+def decode_metrics_endpoints(endpoints):
+    if not isinstance(endpoints, list):
+        raise ValueError('D_POD_INFO must be a list of D worker host:port endpoints')
+    checked = set()
+    for endpoint in endpoints:
+        if not isinstance(endpoint, str) or re.search(r'\s', endpoint):
+            raise ValueError('D_POD_INFO entries must be D worker host:port endpoints')
+        parsed = urlsplit('http://' + endpoint)
+        if (not parsed.hostname or not parsed.port or parsed.username is not None
+                or parsed.path or parsed.query or parsed.fragment):
+            raise ValueError('D_POD_INFO entries must be D worker host:port endpoints')
+        address = (parsed.hostname, parsed.port)
+        if address in checked:
+            raise ValueError('D_POD_INFO contains a duplicate endpoint')
+        checked.add(address)
+    return endpoints
+
+
+def build_cases(task, root, relative_prefix=None, *, adaptive=False):
     modes = task['modes']
     if not modes or any(mode not in MODES for mode in modes):
         raise ValueError(f'modes must select from {list(MODES)}')
@@ -221,6 +267,12 @@ def build_cases(task, root, relative_prefix=None):
     for mode in modes:
         group = task.get('groups', {}).get(mode, {})
         config = {**task.get('config', {}), **group.get('config', {})}
+        stable = config.get('DEFAULT_PERFORMANCE_TEST') == 'stable_stage'
+        if adaptive and not stable:
+            config['DEFAULT_PERFORMANCE_TEST'] = 'default_perf'
+        decode_endpoints = config.pop('D_POD_INFO', [])
+        if mode == 'pure_d':
+            config['D_POD_INFO'] = decode_metrics_endpoints(decode_endpoints)
         for key in ['WORK_PATH', 'MODEL_NAME', 'MODEL_PATH', 'HOST_IP', 'HOST_PORT']:
             if not config.get(key):
                 raise ValueError(f'{mode}: config.{key} is required')
@@ -241,7 +293,10 @@ def build_cases(task, root, relative_prefix=None):
             seed = int(task.get('seed', 1024))
             for cc_input in task['concurrency']:
                 cc = integer(cc_input, 'concurrency')
-                if 'data_num' in scenario:
+                if stable:
+                    total = cc * 10
+                    count_policy = 'concurrency_x10'
+                elif 'data_num' in scenario:
                     total = integer(scenario['data_num'], 'data_num')
                     count_policy = f'fixed_{total}'
                 else:
@@ -326,7 +381,10 @@ def prepare(task_path, source, root):
         api_template = (source / 'default_api.py').read_text(encoding='utf-8-sig')
         if '"api_key_for_replace"' not in api_template and "'api_key_for_replace'" not in api_template:
             raise ValueError('Unsupported API key placeholder; inspect the working template before adaptive use')
-    patched = adapt_native((source / 'aisbench_test.py').read_text(encoding='utf-8-sig'), adaptive)
+    decode_config = {**task.get('config', {}), **task.get('groups', {}).get('pure_d', {}).get('config', {})}
+    collect_draft_acceptance = 'pure_d' in task['modes'] and bool(decode_config.get('D_POD_INFO'))
+    patched = adapt_native((source / 'aisbench_test.py').read_text(encoding='utf-8-sig'),
+                           adaptive, collect_draft_acceptance)
     if adaptive:
         task['search_plan'] = search_plan(task, root)
         cases = []
@@ -344,10 +402,14 @@ def prepare(task_path, source, root):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, destination)
     (root / 'auto_tool' / 'aisbench_test.py').write_text(patched, encoding='utf-8')
+    if collect_draft_acceptance:
+        shutil.copy2(Path(__file__).with_name('mtp_acceptance.py'), root / 'auto_tool' / 'mtp_acceptance.py')
     for case in cases:
         materialize_case(root, case)
     task['cases'] = cases
     task['compatibility_patches'] = ['Disable save_result -> save_log archive; preserve native log and details']
+    if collect_draft_acceptance:
+        task['compatibility_patches'].append('Sample MTP counters around the formal pure D invocation')
     if adaptive:
         task['compatibility_patches'] += [
             'Preserve AISBench pipeline exit status with Bash pipefail',

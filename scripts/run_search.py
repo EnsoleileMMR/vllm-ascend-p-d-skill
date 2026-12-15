@@ -70,13 +70,16 @@ def evaluate(case):
     if latency is not None:
         case['observed_latency_ms'] = latency
     requests = case['data_num']
+    total = metrics.get('total_requests')
+    stable = case.get('config', {}).get('DEFAULT_PERFORMANCE_TEST') == 'stable_stage'
+    # The stable table counts only requests inside the measured steady-state window.
+    valid_total = 0 < total <= requests if stable and total is not None else total == requests
     output = case['output_len']
     if case['status'] != 'completed':
         reason = 'process_failed'
     elif latency is None or latency < 0 or throughput is None or throughput <= 0:
         reason = 'missing_or_invalid_formal_metric'
-    elif (metrics.get('total_requests'), metrics.get('success_requests'),
-          metrics.get('failed_requests')) != (requests, requests, 0):
+    elif not valid_total or (metrics.get('success_requests'), metrics.get('failed_requests')) != (total, 0):
         reason = 'request_counts_incomplete_or_failed'
     elif any(metrics.get(key, output) != output for key in ('output_tokens_min', 'output_tokens_max')) or (
             metrics.get('output_tokens_avg') != output):

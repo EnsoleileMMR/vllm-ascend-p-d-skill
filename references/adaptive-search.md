@@ -1,6 +1,6 @@
 # 纯 P / 纯 D 按时延目标选点
 
-在 PD 分离部署中，纯 P 和纯 D 默认使用自适应任务，search 可省略，或用来覆盖搜索预算。开始准备服务前按 [选择执行方式](../SKILL.md#选择执行方式) 确认部署形态。用户给场景长度和纯 P 复用策略。TTFT/TPOT 目标独立可选，统计列默认 Average。并发上限由搜索过程和内部预算决定。每点正式请求数固定为设置并发的 4 倍，按 AISBench default_perf 读取 Stage=total。预热请求另计。保留原有固定矩阵入口以执行用户指定的测试点。
+在 PD 分离部署中，纯 P 和纯 D 默认使用自适应任务，search 可省略，或用来覆盖搜索预算。开始准备服务前按 [选择执行方式](../SKILL.md#选择执行方式) 确认部署形态。用户给场景长度和纯 P 复用策略。TTFT/TPOT 目标独立可选，统计列默认 Average。并发上限由搜索过程和内部预算决定。每点默认发并发数 4 倍的正式请求，按 `default_perf` 读取 `Stage=total`。指定 `stable_stage` 时，每点发并发数 10 倍的正式请求，按 `Stage=stable` 统计。预热请求另计。保留原有固定矩阵入口以执行用户指定的测试点。
 
 ## 准备与运行
 
@@ -27,15 +27,16 @@
     "HOST_IP": "actual-proxy-host",
     "HOST_PORT": "actual-proxy-port",
     "URL": "",
-    "POD_INFO": ["actual-p-worker:port"]
+    "POD_INFO": ["actual-p-worker:port"],
+    "D_POD_INFO": ["actual-d-worker:port"]
   },
   "health_url": "http://actual-host:port/health"
 }
 ~~~
 
-使用 pure_p_prefix 时，场景还需 repeat_rate。Average、P90、P99 可按 CASE 分别设置，默认 Average。tpot_goal 默认为 ceiling；明确要求贴近指定值时可用 closest。groups 可按 mode 覆盖 config、dp、npu_num、health_url。P benchmark 的 --dp 取 P 端 DP。seed 和 prefix_num 默认分别为 1024、1。搜索使用 default_perf。自适应搜索固定 RR=0。确认 traffic_cfg 或数据时间戳没有覆盖不限速行为。正 RR 的测试使用固定矩阵。自适应任务可省略 request_rate 或写 0，concurrency、data_num、data_num_rule、rounds 由流程派生。E2E 使用固定矩阵任务。
+使用 pure_p_prefix 时，场景还需 repeat_rate。Average、P90、P99 可按 CASE 分别设置，默认 Average。tpot_goal 默认为 ceiling；明确要求贴近指定值时可用 closest。groups 可按 mode 覆盖 config、dp、npu_num、health_url。P benchmark 的 --dp 取 P 端 DP。seed 和 prefix_num 默认分别为 1024、1。搜索默认使用 `default_perf`。明确要求稳态时，将任务或对应配置组的 `config.DEFAULT_PERFORMANCE_TEST` 设为 `"stable_stage"`。自适应搜索固定 RR=0。确认 traffic_cfg 或数据时间戳没有覆盖不限速行为。正 RR 的测试使用固定矩阵。自适应任务可省略 request_rate 或写 0，concurrency、data_num、data_num_rule、rounds 由流程派生。E2E 使用固定矩阵任务。
 
-纯 P 和纯 D 每场景默认最多 11 个倍增粗扫点、3 个并发中点。用 search.max_coarse_points、search.max_p_concurrency_midpoints 和 search.max_d_midpoints 调整相应预算。纯 P 另有 1 个推荐点邻近补测名额，search.max_p_recommendation_neighbors 设为 0 可关闭。到点数预算时记录是否仍在增长。脚本需要 Python 3.9+，原生工具的测试环境需有 Bash，制图需 matplotlib。
+纯 P 和纯 D 每场景的倍增粗扫默认最多 13 档，从并发 1 至 4096。可用 `search.max_coarse_points` 在 3–13 档内调整。纯 P 的并发二分默认最多 3 次，由 `search.max_p_concurrency_midpoints` 控制。纯 D 有 TPOT 目标时默认最多补测 3 个并发中点，由 `search.max_d_midpoints` 控制。不设 TPOT 目标时纯 D 只跑粗扫。两个中点预算均可设为 0–12。纯 P 另可补测 1 个推荐点附近的并发，`search.max_p_recommendation_neighbors` 设为 0 可关闭。到点数预算时记录是否仍在增长。脚本需要 Python 3.9+，原生工具的测试环境需有 Bash，制图需 matplotlib。
 
 ~~~bash
 python3 /path/to/skill/scripts/prepare_run.py \
@@ -80,20 +81,22 @@ python3 /work/vllm_bench_runs/run_001/plot_results.py \
 
 ## 纯 D 决策
 
-1. 固定 RR=0、CASE 输出长度（至少两个 token）、prefix_cache、repeat_rate=1.0、prefix_test。P 开启前缀缓存，D 关闭。每点用对应前缀先预热，正式阶段按当前并发发 4×并发条请求。
+1. 固定 RR=0、CASE 输出长度（至少两个 token）、prefix_cache、repeat_rate=1.0、prefix_test。P 开启前缀缓存，D 关闭。每点用对应前缀先预热，正式阶段按统计模式发请求，默认 4×并发，稳态 10×并发。
 2. 倍增粗扫。出现第一个 TPOT 超限点仍继续，直到连续三个有效档位的全局输出 token/s 按同一 5% 规则趋平，或到内部预算。能取得 D 端运行、排队、KV 及抢占指标时一起保留，用于解释平台。
 3. ceiling 模式下只选一端达标、一端超限、超限端全局输出吞吐高于当前最佳达标点、且还有整数中点的相邻区间。优先超限端吞吐最高的区间，测向下取整的中点。每次补点后重算，默认最多 3 点。如果所有已测点都达标或都超限，保留直接选点结果或最低实测 TPOT。
 4. 取 TPOT 达标的最高全局输出 token/s，同值时优先更低 TPOT、再取更低并发。closest 模式优先补跨越目标或靠近目标的区间，按 |实测TPOT−目标TPOT| 的最小值选点，返回带符号偏差。同偏差取更高吞吐，再取更低并发。
 
 ## 验证、指标和交付
 
-只解析正式阶段的 Stage=total。成功请求数与总请求数都应等于 4×并发，失败数为 0；要求的指标和实际输出 token 长度都需能验证。输入同时保留设定和实测，随 CASE 对 chat template 的要求核对。有效测量的时延超过目标仍保留，异常点跳过选点。单点异常且服务健康时，粗扫继续。纯 P TTFT/纯 D TPOT 用选定列与目标比较，等于目标算达标，计算前统一成 ms。
+默认读取 `Stage=total`，成功请求数和总请求数须等于设定请求数。稳态读取 `Stage=stable`，稳态窗口的总请求数须大于 0 且不超过设定请求数，成功数须等于稳态样本数。两种模式均要求相应统计阶段的失败数为 0，并验证所需指标和实际输出 token 长度。输入同时保留设定和实测，随 CASE 对 chat template 的要求核对。有效测量的时延超过目标仍保留，异常点跳过选点。单点异常且服务健康时，粗扫继续。纯 P TTFT/纯 D TPOT 用选定列与目标比较，等于目标算达标，计算前统一成 ms。
 
 QPS 取 Common Metric 的 Request Throughput，可用成功请求数/Benchmark Duration 秒数核对。纯 D 吞吐取 Common Metric 的 Output Token Throughput，可用正式总生成 token/Benchmark Duration 秒数核对。实际前缀命中按正式窗口内命中增量/查询增量，HBM 与外部缓存分别统计。原生工具未提供完整指标或 POD_INFO 未明确指向 P 端时，相关字段留空。
 
+纯 D 在前缀预热结束、正式 AISBench 命令开始前与正常结束后，分别采集 `D_POD_INFO` 中所有 D 实例的 Prometheus token 计数。将各端点、各 engine 的增量相加，用采信 token 总增量除以草稿 token 总增量。正式窗口内须独占这些 D 实例的推理流量。未配置 D 端点、任一端点不可读、计数重置或草稿增量为零时，MTP 三列留空。
+
 result/summary.csv 每个实测点一行，保留配置、正式指标、测量状态和日志位置。`repeat rate` 用百分数显示，Prefill HBM Hit Rate 固定保留两位小数。set concurrency 是设置并发，Concurrency 沿用 AISBench Common Metric 中的实测平均在途并发。request rate 是设定 RR，Request Throughput 是实测完成 QPS。粗扫和补点阶段、决策、统计列、数据校验值等可从 task.json 追溯。result/plots 保留粗扫和补点、平台、目标线及选点标记。纯 P 图显示完成 QPS 和平均 TTFT，纯 D 图显示全局输出 token/s 和平均 TPOT。有效测点标注实测吞吐和平均时延，数值保留两位小数。按非平均时延选点时，将目标写在图注中。历史限速曲线仍可读取。
 
-单独运行 summarize_cases.py 汇总一个或多个已准备的自适应任务。case_summary.csv 与 summary.csv 采用同一套指标列。纯 P 的最高吞吐点、90% 推荐点和 95% 推荐点各占一行，point_type 分别为 peak、recommended_90 和 recommended_95。即使推荐点重合也各有一行。汇总附运行目录、选点状态和停止原因。两张表的缓存命中统计均紧接在 Benchmark Duration 前面。逐点表以原生日志路径收尾，场景汇总表在日志路径后追加 status 和 stop_reason。纯 D 沿用原选点口径。TPOT closest 任务的推荐点取最接近目标的已测点，最高点取全体有效点的最高输出吞吐。未完成的场景列出状态，选点留空。旧任务的纯 P 汇总使用 RR=0 的已测点，按当前规则选点。历史 CSV 可以原样保留。
+单独运行 summarize_cases.py 汇总一个或多个已准备的自适应任务。case_summary.csv 与 summary.csv 采用同一套指标列。纯 P 的最高吞吐点、90% 推荐点和 95% 推荐点各占一行，point_type 分别为 peak、recommended_90 和 recommended_95。即使推荐点重合也各有一行。汇总附运行目录、选点状态和停止原因。两张表的缓存命中统计均紧接在 Benchmark Duration 前面。逐点表以原生日志路径收尾，场景汇总表在日志路径后追加 status 和 stop_reason。纯 D 沿用原选点口径，并在 `summary.csv`、`case_summary.csv` 和导出的用例 `points.csv` 中记录 `MTP Accepted Tokens`、`MTP Draft Tokens`、`MTP Draft Acceptance Rate`。选点汇总使用同一测点的 MTP 数据。TPOT closest 任务的推荐点取最接近目标的已测点，最高点取全体有效点的最高输出吞吐。未完成的场景列出状态，选点留空。旧任务的纯 P 汇总使用 RR=0 的已测点，按当前规则选点。历史 CSV 可以原样保留。
 
 ~~~bash
 python3 /path/to/skill/scripts/summarize_cases.py \

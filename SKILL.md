@@ -3,54 +3,68 @@ name: vllm-pd-aisbench
 description: 根据已有 vLLM/vLLM-Ascend 服务脚本和容器内 aisbench，准备并串行测量纯 P、纯 D 与 E2E 性能，支持不限时延或按 TTFT/TPOT 自动搜索纯 P、纯 D 最佳已测点、固定矩阵、原生 aisbench.log 及曲线汇总。用于真实压测流程，不用于 PD 容量预测或自动并行调优。
 ---
 
-# vLLM 纯 P、纯 D 与 E2E 测试
+# 纯P纯D性能寻优
 
-以用户服务脚本和 auto tool 为基准，不引入未经指定的部署或调优参数。只要求设计时不启动服务；要求执行测试时，在已有授权范围内完成配置、服务准备、测试及画图，不重复请求已经给出的许可。
+以用户提供的服务脚本和 AISBench 自动化工具为基准。未经用户指定，禁止引入新的部署或调优参数。仅设计方案时保持服务现状。用户要求执行测试时，在已有授权范围内完成配置、服务准备、压测和绘图。已明确的授权直接沿用。
 
 ## 选择执行方式
 
-- 先确认启动脚本或当前服务的部署形态。纯 P、纯 D 均使用 PD 分离部署，可沿用用户已有的拓扑（如 1P1D、3P1D）。混部可执行用户明确选择的 E2E。
-- 用户只提供混部脚本或当前为混部，却要求测纯 P 或纯 D 时，先确认是否切换到 PD 分离，以及 P 端和 D 端各用几张卡、如何分配实例和节点。用户已明确的内容无需重复确认。卡数与实例数分别记录，不根据 1P1D、3P1D 推断卡数。确认前可只读核对环境，暂停纯 P / 纯 D 的脚本准备和压测。用户选择保留混部时，只有明确选择 E2E 才执行 E2E。
-- 用户确认切换后，可以基于其原脚本在工作目录生成 P、D、Proxy 启动文件。先核对可用卡、并行配置、版本兼容性、KV connector 和 Proxy 依赖，再按确认的分配准备；缺少关键依赖或分配无法运行时说明具体缺项。原始混部脚本保留。只有用户已授权启动时才拉起新服务，完成真实推理再发压。
-- 纯 P、纯 D 默认按 [纯 P / 纯 D 按时延目标选点](references/adaptive-search.md) 使用自适应任务，可省略 search 对象。用户不需要输入并发上限或请求数。runner 探测并发，每点发 4×并发条请求，按时延约束选择最高吞吐点并画曲线。纯 P 还按 QPS 和 TTFT 推荐运行点。
-- 给了明确并发列表或正 RR 时，使用下文固定矩阵。E2E 也用固定矩阵。
-- AISBench 的 `DEFAULT_PERFORMANCE_TEST` 默认用 `"default_perf"`。只有用户明确要求稳态测试时，才在固定矩阵任务的 `config.DEFAULT_PERFORMANCE_TEST` 写 `"stable_stage"`，由准备脚本生成到各测点的 `config.py`。稳态指标读原生 `aisbench.log` 的 `Stage=stable`。当前自适应搜索及自动 CSV/曲线使用 `Stage=total`，用户同时要求稳态和自动选点时先说明支持范围。配置示例见 [稳态统计](references/task-format.md#稳态统计)。
+### 部署形态
 
-## 输入与发现
+1. 根据启动脚本或当前服务确认部署形态。纯 P、纯 D 使用 PD 分离部署，可沿用已有拓扑，例如 1P1D、3P1D。混部仅执行用户明确选择的 E2E。
+2. 当前服务为混部或仅有混部脚本，且用户要求测纯 P 或纯 D 时，确认是否切换为 PD 分离，并确认 P、D 各自的卡数、实例和节点分配。分别记录卡数和实例数，禁止由 1P1D、3P1D 推断卡数。沿用用户已明确的信息。确认前可只读核对环境，纯 P、纯 D 的脚本准备和压测暂停。
+3. 确认切换后，核对可用卡、并行配置、版本兼容性、KV connector 和 Proxy 依赖，再按确认的分配，基于用户原脚本在工作目录生成 P、D、Proxy 启动文件，并保留原始混部脚本。关键依赖缺失或分配不可运行时，说明具体缺项。取得启动授权后方可拉起新服务，通过正式入口完成真实推理后再压测。
 
-收集服务器连接方式、容器名、服务脚本路径（PD 分离为 P/D/Proxy 或总启动入口，混部 E2E 为服务脚本）、工作目录、测试类型、场景输入输出长度和 prefix 重复率，以及启动或复用服务。固定矩阵另需并发列表、每点请求数或明确规则。自适应的时延目标可省略，省略时搜索吞吐平台并报告最高实测吞吐。请求速率默认 0，seed 默认 1024，prefix_num 默认 1。1k=1024 token。凭据不写入任务、脚本、报告或 skill。
+### 测试策略
 
-纯 P 省略 TTFT 上限时，粗扫后在最高实测 QPS 的 95% 边界做有限二分。每个用例分别按峰值 QPS 的 90% 和 95% 选推荐并发。有 TTFT 上限时，在达标点中计算峰值和两档推荐。二分后若两档推荐并发之间有空档，可再补测一档，随后重算选点。
+#### 纯 P / 纯 D 自适应搜索
 
-从选定脚本和运行配置识别模型名称、权重/tokenizer 路径、P 端 DP、并行方式、设备、网络、入口及 metrics 地址。多套脚本不得拼接。仅缺失且无法发现的内容才问用户。测试 --dp 等于 P 端 DP；混部取服务 DP。不是 D 端 DP、TP 或 API server 数量。
+纯 P、纯 D 默认使用[自适应搜索](references/adaptive-search.md)。可省略 `search`，由 runner 自动扫描并发。测点由 [`prepare_run.py`](scripts/prepare_run.py) 的 `build_search_case()` 生成。默认使用 `default_perf`，每点正式请求数为并发的 4 倍，按 `Stage=total` 选点。指定稳态时使用 `stable_stage`，每点正式请求数为并发的 10 倍，按 `Stage=stable` 选点和绘图。预热请求另计。时延目标可选，省略时搜索吞吐平台。两种场景均绘制性能曲线。
 
-现场命令见 [references/operations.md](references/operations.md)。任务格式及工具使用见 [references/task-format.md](references/task-format.md)。默认使用 skill 自带的完整 [assets/aisbench_auto_tools_prefix](assets/aisbench_auto_tools_prefix/README.md)，含源码、GSM8K.jsonl、原始教程及 LICENSE，无需联网下载或要求用户另行提供目录。用户明确指定其他工具版本时用 --tool-source 覆盖，并读取该版本源码，不能假定 README 与实现一致。来源与校验值见 [references/tool-provenance.json](references/tool-provenance.json)。容器仍需已有 aisbench、模型/tokenizer 和运行依赖；本包不是容器镜像或离线依赖安装包。
+- **纯 P 看 QPS 和 TTFT。** 设置 TTFT 上限时，从达标测点中选出 QPS 最高的点。省略上限时，报告最高实测 QPS，并在该值的 95% 边界做有限二分。每个用例按峰值 QPS 的 90% 和 95% 分别给出推荐并发。有 TTFT 上限时，两档推荐也只使用达标点。二分后若两档推荐并发之间有空档，可补测一档并重算。
+- **纯 D 看输出 token/s 和 TPOT。** 设置 TPOT 上限时，从达标测点中选出输出 token/s 最高的点。省略上限时，报告输出 token/s 最高的实测点。
 
-## 固定测试语义
+#### 固定矩阵
 
-| mode | 输出长度 | repeat_rate | 前缀预热 | P prefix caching | D prefix caching |
+E2E 按指定并发列表运行[固定矩阵](references/task-format.md)。纯 P、纯 D 给定明确并发列表或请求速率（RR）大于 0 时，也使用固定矩阵。
+
+自适应搜索和固定矩阵均通过 `config.DEFAULT_PERFORMANCE_TEST` 指定[稳态统计](references/task-format.md#稳态统计)。明确要求稳态时设为 `"stable_stage"`，每点正式请求数自动设为并发的 10 倍。稳态指标取原生 `aisbench.log` 的 `Stage=stable`。固定矩阵的自动 CSV 和曲线仍取 `Stage=total`。
+
+## 输入与环境核对
+
+- **任务输入。** 收集服务器连接方式、容器名、工作目录、测试类型、输入输出长度、前缀重复率，以及启动或复用服务的要求。PD 分离提供 P、D、Proxy 脚本或总启动入口，混部 E2E 提供服务脚本。固定矩阵需并发列表，`default_perf` 测点还需每点请求数或明确的请求数规则。自适应任务可省略时延目标，无需用户提供并发上限或请求数。
+- **默认值与凭据。** 请求速率默认为 0，`seed` 默认为 1024，`prefix_num` 默认为 1。1k 等于 1024 token。任务、脚本、报告及 Skill 中禁止写入凭据。
+- **运行配置。** 从选定脚本和运行配置识别模型名称、权重和 tokenizer 路径、P 端 DP、并行方式、设备、网络、服务入口及 metrics 地址。禁止拼接多套脚本。仅就缺失且无法从环境确认的信息询问用户。
+- **并行与监控参数。** 测试 `--dp` 在 PD 分离时取 P 端 DP，在混部时取服务 DP。禁止使用 D 端 DP、TP 或 API server 数量代填。P 端缓存命中率使用 `POD_INFO`。纯 D 测试需识别所有实际承载解码的 D 实例，将各实例独立的 metrics 地址填入 `D_POD_INFO`。
+- **工具与依赖。** 默认使用 Skill 自带的完整 [AISBench 自动化工具](assets/aisbench_auto_tools_prefix/README.md)，其中包含源码、`GSM8K.jsonl`、原始教程及 `LICENSE`，无需联网下载或由用户另行提供目录。只有用户明确指定其他版本时才使用 `--tool-source` 覆盖，并读取指定版本源码核对实际行为。工具在已有 aisbench、模型、tokenizer 及运行依赖的容器内运行。工具来源及校验值见 [来源记录](references/tool-provenance.json)。
+
+发现环境、准备服务和处理异常时，参照 [现场操作](references/operations.md)。任务字段及工具命令见 [任务格式](references/task-format.md)。
+
+## 测试模式与服务配置
+
+| `mode` | 输出长度 | `repeat_rate` | 前缀预热 | P 端前缀缓存 | D 端前缀缓存 |
 |---|---|---|---|---|---|
-| pure_p_no_prefix | 1 | 0 | 否 | 关闭 | 关闭 |
-| pure_p_prefix | 1 | 用户提供 | --prefix_test | 开启 | 关闭 |
-| pure_d | 用户提供 | 1.0 | --prefix_test | 开启 | 关闭 |
-| e2e | 用户提供 | 用户提供 | 大于 0 时 --prefix_test | 保留指定配置 | 保留指定配置 |
+| `pure_p_no_prefix` | 1 | 0 | 否 | 关闭 | 关闭 |
+| `pure_p_prefix` | 1 | 用户提供 | `--prefix_test` | 开启 | 关闭 |
+| `pure_d` | 用户提供 | 1.0 | `--prefix_test` | 开启 | 关闭 |
+| `e2e` | 用户提供 | 用户提供 | 大于 0 时使用 `--prefix_test` | 保留指定配置 | 保留指定配置 |
 
-无复用采用 normal 数据集，其余采用 prefix_cache。纯 D 的 1.0 是负载设置，不表示实测必然 100% 命中。固定矩阵仅汇总结果。自适应按自己的正式结果有效性检查和时延目标选点，命中率作为实测记录。E2EL、TTFT 保留客户端日志原始口径，不称为隔离出的内核计算时间。
-
-只生成用户明确选择的 modes，不自动由批量 E2E 派生其他类型。改变缓存开关需要对应服务配置组；仅长度、prefix、并发改变时复用同组服务。除用户确认的 PD 拆分所需调整外，保持其余模型、量化、TP/DP/PCP、MTP、调度设置不变。拓扑、并行方式和上下文不足等必要服务修改必须显式记录。
+- 无复用使用 `normal` 数据集，其余使用 `prefix_cache`。纯 D 的 `repeat_rate=1.0` 是负载配置，缓存命中率以实测为准。固定矩阵仅汇总结果。自适应搜索按正式结果有效性和时延目标选点，命中率作为实测指标记录。
+- 仅生成用户明确选择的 `modes`。批量 E2E 仅生成 E2E 测试。改变缓存开关时使用对应服务配置组。只变更长度、前缀或并发时复用同组服务。
+- 除用户确认的 PD 拆分所需调整外，沿用模型、量化、TP、DP、PCP、MTP 和调度设置。显式记录拓扑、并行方式、上下文不足等原因导致的必要服务修改。
 
 ## 固定矩阵执行流程
 
-1. 发现服务器、容器、挂载、网卡、设备、现有服务及 aisbench 安装。区分 HTTP、Host 通信、分布式协调和 KV 传输地址；禁止全局替换所有 IP。
-2. 复制原始服务脚本到 source_scripts；在 vllm/E2E、vllm/纯p、vllm/纯D 下准备工作副本。纯 P 两种模式放到纯p/无复用、纯p/有复用，避免覆盖。原脚本保留。
-3. 固定矩阵保存 task.json。请求数来自用户值或明确规则，不按并发猜测。矩阵执行中不自动增删点。
-4. 将 skill 的 scripts/ 与 assets/ 一起传到容器可访问位置，保持相对目录结构；运行 prepare_run.py，默认从自带 assets 复制干净源码至本轮 auto_tool，并按 case 生成独立工作目录、config.py、命令与数据集目录。它不启动负载，不联网获取源码。
-5. 按部署依赖启动或复用对应配置组。服务日志直接写 logs/<类型>；P/D/Proxy 分别保存，混部写 server.log。检查健康并通过正式入口 curl 完成真实推理，等待首次编译，不靠固定 sleep 判定就绪。
-6. 运行 run_matrix.py --mode <mode>，同一 aisbench 安装目录只能有一个压测任务。每点直接生成原生 aisbench.log，不添加 console.log、复制、重命名或二次归档。默认不重跑已完成点。
-7. 单点进程失败记录退出码；服务仍可用则继续，服务不可用或设备异常则停止，不自动重启/重置。runner 使用 health_url 探测，设备状态由执行 agent 观察。固定矩阵只记录执行状态。
-8. 所有配置组结束后运行 plot_results.py，生成 result/summary.csv 和 result/plots。缺字段留空、不补 0、不自动重测。
+1. **环境发现。** 核对服务器、容器、挂载、网卡、设备、现有服务和 aisbench 安装。分别识别 HTTP、Host 通信、分布式协调和 KV 传输地址，禁止全局替换 IP。
+2. **准备启动脚本。** 将原始服务脚本复制到 `source_scripts/` 并保留原件，在 `vllm/E2E/`、`vllm/纯p/`、`vllm/纯D/` 下准备工作副本。纯 P 的两种模式分别使用 `vllm/纯p/无复用/` 和 `vllm/纯p/有复用/`。
+3. **保存任务。** 将固定矩阵保存为 `task.json`。稳态测点由准备脚本自动计算请求数，其余测点使用用户给定的请求数或规则。执行期间按原矩阵发压，禁止自动增删测点。
+4. **准备测点。** 将 Skill 的 `scripts/` 和 `assets/` 一起传到容器可访问的位置，保持相对目录结构。运行 `prepare_run.py`，默认从内置 `assets/` 将干净源码复制到本轮 `auto_tool/`，为每个测点生成独立工作目录、`config.py`、命令和数据集目录。此步骤只准备文件，源码从本地读取。
+5. **检查服务就绪。** 按部署依赖启动或复用对应配置组。服务日志直接写入 `logs/<类型>/`。P、D、Proxy 日志分别保存，混部日志写入 `server.log`。检查健康状态，用 `curl` 通过正式入口完成真实推理，并等待首次编译完成。以实际推理验证就绪，禁止以固定等待时长代替就绪检查。
+6. **串行运行。** 执行 `run_matrix.py --mode <mode>`。同一 aisbench 安装目录同时只允许运行一个压测任务。每个测点直接生成原生 `aisbench.log`。禁止额外生成 `console.log`，或复制、重命名、二次归档原生日志。默认跳过已完成的测点。
+7. **处理异常。** 单点进程失败时记录退出码。runner 通过 `health_url` 探测服务状态，执行 Agent 检查设备状态。服务可用且设备无异常时继续，服务不可用或设备异常时停止。禁止自动重启服务或重置设备。固定矩阵仅记录执行状态。
+8. **汇总结果。** 全部配置组结束后，运行 `plot_results.py` 生成 `result/summary.csv` 和 `result/plots/`。缺失字段留空，禁止补零或自动重测。
 
-## 执行工作目录
+## 执行目录与隔离规则
 
 ```text
 <工作目录>/vllm_bench_runs/<run_id>/
@@ -62,21 +76,28 @@ description: 根据已有 vLLM/vLLM-Ascend 服务脚本和容器内 aisbench，�
   logs/{E2E,纯p,纯D}/
   result/<类型>/in262144_out1024/prefix90/c002_n240_rr0/
     aisbench.log
-    config.py                       # case 工具副本的配置
-    aisbench_test.py                 # 其余原生源码也在此工作目录
+    config.py                       # 测点工具副本的配置
+    aisbench_test.py                 # 其余原生源码也在此目录
   plot_results.py
 ```
 
-独立 case 目录避免日志被下一点清空；不能在单一目录跑完后复制日志。prepare 只复制源码资源，不复制历史日志、picked_ids.txt、outputs 或已有数据。对已核实版本，移除 case 副本 save_result 中对 save_log 的单次调用，禁用工具内置日志二次复制；保留原生 CSV 和详细输出。调用结构不同时先适配副本，不能静默忽略。任务记录兼容补丁，原工具源码不改。
+- **测点目录。** 每个测点在独立工作目录运行，防止后续测点清空日志。禁止在同一目录运行后再复制日志。`prepare_run.py` 仅复制源码资源，排除历史日志、`picked_ids.txt`、`outputs` 和已有数据。
+- **日志兼容处理。** 对已核实的工具版本，仅移除测点副本中 `save_result` 对 `save_log` 的单次调用，禁用工具内置的日志二次复制，同时保留原生 CSV 与详细输出。调用结构不同时先适配副本。将兼容补丁记录到任务中，修改仅限工具副本。
+- **共享路径与数据。** 工具会修改共享 `WORK_PATH` 下的模型配置和数据软链接，各测点即使目录独立也须串行。按测点隔离数据目录，防止因文件名未包含 `seed` 或 `prefix_num` 而覆盖。
+- **同数据对照。** `picked_ids.txt` 和随机抽样会影响数据选择，相同 `seed` 无法保证不同并发使用相同数据。报告中按实际数据使用情况描述。仅当用户明确要求同数据比较时，实现配套前缀文件和正式文件复用。当前版本同时使用 `--dataset` 与 `--prefix_test` 会使前缀路径为空，禁止直接组合。
 
-共享 WORK_PATH 的模型配置和数据软链接会被修改，独立 case 仍须串行。数据目录按 case 隔离，避免文件名不含 seed/prefix_num 导致覆盖。picked_ids.txt 和随机抽样意味着相同 seed 不保证相同数据，不宣称跨并发数据相同。用户明确要求同数据比较时再实现配套前缀/正式文件复用，不能直接组合 --dataset 与 --prefix_test（当前版本前缀路径为空）。
+## 指标、图表与交付
 
-## 记录与画图
+### 指标口径
 
-纯 P、纯 D 自适应场景用 `publish_results.py` 导出独立的用户结果目录，按时延约束和模式分组，交付选点表、曲线、用例逐点表、命令和各测点原生 `aisbench.log`，以及整套 vLLM 启动文件和实际运行的服务日志。用户提供 PD 分离部署时，每个纯 P 缓存组都保留 P、D、Proxy 启动脚本和 Proxy Python 入口等必要依赖，直连 P 的用例也保留同一套配套文件。任务状态、数据集和执行工具留在独立工作目录。目录及命令见 [交付目录](references/adaptive-search.md#交付目录)。固定矩阵的逐点汇总使用 `plot_results.py`。
+- 固定矩阵从正式表的 `Stage=total` 提取 `Average` 列的 E2EL、TTFT、TPOT、ITL。稳态指标从原生日志的 `Stage=stable` 读取。
+- `Common Metric` 提取 `Total Requests`、`Concurrency`、`Request Throughput(QPS)`、`Output Token Throughput` 和 `Total Token Throughput`。纯 P 省略 TPOT、ITL 和 `Total Token Throughput`。另存设置并发、长度、前缀、请求速率和日志路径。
+- E2EL 为单请求平均端到端总时长，禁止用 `Benchmark Duration` 代填。E2EL、TTFT 均采用客户端日志口径，禁止将其解读为单独的内核计算时间。`Concurrency` 为平均系统并发，命令设置的并发单列记录。时延统一为 ms，QPS 为 req/s，token 吞吐为 token/s。
+- 纯 D 每个用例的逐点 CSV 和最终汇总 CSV 均记录 MTP 采信 token 数、草稿 token 数和采信率。采信率为正式阶段各 D 实例的采信计数增量总和除以草稿计数增量总和。
 
-固定矩阵取正式表 Stage=total 的 Average：E2EL、TTFT、TPOT、ITL。Common Metric 取 Total Requests、Concurrency、Request Throughput(QPS)、Output Token Throughput、Total Token Throughput。纯 P 不记录 TPOT、ITL、Total Token Throughput。另存设置并发、长度、prefix、请求速率、日志路径。
+### 图表与交付内容
 
-E2EL 是单请求平均端到端总时长，不是 Benchmark Duration。Concurrency 是平均系统并发，命令并发单列；画图横轴用设置并发。时延统一 ms、QPS 为 req/s、吞吐为 token/s。按类型、输入输出、prefix、请求数策略、请求速率和轮次分组：固定请求数分别成组，明确指定的“并发×倍数”按同一规则成组并记录各点实际请求数。不跨场景连线。缺失项留空、不虚构失败点数据。
-
-最终报告执行/未执行范围、原生日志位置、汇总和图表；仅准备时明确没有真实压测。不要附加结果验收、自动调优、容量预测或外部发布步骤。
+- **绘图规则。** 横轴使用设置并发。按测试类型、输入输出长度、前缀、请求数策略、请求速率和轮次分组，同一场景组内连线。不同固定请求数分别成组，明确指定的“并发×倍数”按同一规则成组，并记录每点实际请求数。缺失指标或失败点无实测数据时留空。
+- **固定矩阵。** 使用 `plot_results.py` 生成逐点汇总和图表。
+- **自适应搜索。** 使用 `publish_results.py` 导出独立的用户结果目录，按时延约束和模式分组。交付选点表、曲线、用例逐点表、命令、各测点原生 `aisbench.log`、完整的 vLLM 启动文件和实际运行的服务日志。用户提供 PD 分离部署时，每个纯 P 缓存组均保留 P、D、Proxy 启动脚本及 Proxy Python 入口等必要依赖，直连 P 的用例同样保留全套配套文件。任务状态、数据集和执行工具保存在执行工作目录。详见 [交付目录](references/adaptive-search.md#交付目录)。
+- **完成说明。** 说明已执行及未执行的范围、原生日志位置、汇总和图表。仅完成准备时，明确标记为未执行真实压测。结果验收、自动调优、容量预测和外部发布均不属于本流程。

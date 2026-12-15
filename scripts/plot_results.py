@@ -24,6 +24,7 @@ CACHE_FIELDS = [
     'prefill_hbm_hits', 'prefill_hbm_queries', 'prefill_hbm_hit_rate',
     'prefill_external_hits', 'prefill_external_queries', 'prefill_external_hit_rate',
 ]
+MTP_FIELDS = ['mtp_accepted_tokens', 'mtp_draft_tokens', 'mtp_draft_acceptance_rate']
 FIELDS = (METADATA + list(PERFORMANCE.values()) + list(dict.fromkeys(COMMON.values()))
           + [f'{name}_{stat}_ms' for name in ('ttft', 'tpot') for stat in ('p90', 'p99')]
           + ['ttft_samples', 'tpot_samples', 'latency_samples', 'input_tokens_avg', 'input_tokens_min', 'input_tokens_max',
@@ -60,6 +61,8 @@ CSV_HEADERS = {
     'prefill_hbm_hit_rate': 'Prefill HBM Hit Rate',
     'prefill_external_hits': 'Prefill External Hits', 'prefill_external_queries': 'Prefill External Queries',
     'prefill_external_hit_rate': 'Prefill External Hit Rate',
+    'mtp_accepted_tokens': 'MTP Accepted Tokens', 'mtp_draft_tokens': 'MTP Draft Tokens',
+    'mtp_draft_acceptance_rate': 'MTP Draft Acceptance Rate',
     'search_id': 'scenario_id', 'target_ms': 'latency_target_ms', 'log_path': 'aisbench_log_path',
 }
 
@@ -75,7 +78,7 @@ def percentage(value, decimals=None):
 def csv_value(field, value):
     if field == 'repeat_rate':
         return percentage(value)
-    if field == 'prefill_hbm_hit_rate':
+    if field in {'prefill_hbm_hit_rate', 'mtp_draft_acceptance_rate'}:
         return percentage(value, decimals=2)
     return value
 
@@ -93,7 +96,7 @@ def numeric(text, latency=False):
     return value if math.isfinite(value) else None
 
 
-def parse_log(text, prefix_test=False):
+def parse_log(text, prefix_test=False, pure_d=False, *, stage='total'):
     text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
     starts = list(re.finditer(r'\[开始\]\s*全量数据集测试', text))
     if starts:
@@ -118,7 +121,10 @@ def parse_log(text, prefix_test=False):
         if cells[0] == 'Common Metric':
             header, kind = cells, 'common'
             continue
-        if not header or ('Stage' in header and field(header, cells, 'Stage') != 'total'):
+        if not header:
+            continue
+        row_stage = field(header, cells, 'Stage') if 'Stage' in header else 'total'
+        if row_stage != stage:
             continue
         name = cells[0]
         if kind == 'common' and name in COMMON:
@@ -153,6 +159,13 @@ def parse_log(text, prefix_test=False):
                 if hit is not None and query is not None and 0 <= hit <= query and query > 0:
                     metrics.update({f'prefill_{name}_hits': hit, f'prefill_{name}_queries': query,
                                     f'prefill_{name}_hit_rate': hit / query})
+    if pure_d and starts and metrics.get('failed_requests') == 0:
+        snapshots = re.findall(r'MTP draft acceptance: accepted=(\d+) drafted=(\d+)\s*$', text, re.MULTILINE)
+        if len(snapshots) == 1:
+            accepted, draft = map(int, snapshots[0])
+            if draft > 0 and 0 <= accepted <= draft:
+                metrics.update(mtp_accepted_tokens=accepted, mtp_draft_tokens=draft,
+                               mtp_draft_acceptance_rate=accepted / draft)
     return metrics
 
 
@@ -164,7 +177,11 @@ def field(header, cells, name):
 
 def case_metrics(case):
     path = Path(case['log'])
-    metrics = parse_log(path.read_text(encoding='utf-8', errors='replace'), case.get('prefix_test', False))
+    stable_search = (case.get('search_id') and
+                     case.get('config', {}).get('DEFAULT_PERFORMANCE_TEST') == 'stable_stage')
+    metrics = parse_log(path.read_text(encoding='utf-8', errors='replace'),
+                        case.get('prefix_test', False), case['mode'] == 'pure_d',
+                        stage='stable' if stable_search else 'total')
     if not case.get('config', {}).get('POD_INFO'):
         metrics = {key: value for key, value in metrics.items() if not key.startswith('prefill_')}
     return metrics
@@ -419,7 +436,7 @@ def load_references(result_dirs):
 def write_summary_csv(output, rows, leading_fields=(), trailing_fields=(), drop_fields=()):
     fields = [field for field in FIELDS if field not in HIDDEN_CSV_FIELDS and field != 'log_path']
     index = fields.index('benchmark_duration_ms')
-    fields[index:index] = CACHE_FIELDS
+    fields[index:index] = CACHE_FIELDS + MTP_FIELDS
     fields = [*leading_fields, *fields, 'log_path', *trailing_fields]
     fields = [field for field in fields if field not in drop_fields]
     with output.open('w', encoding='utf-8-sig', newline='') as stream:
@@ -437,7 +454,12 @@ def summarize(result_dir, reference_dirs=()):
     for row in rows:
         if row.get('search_id'):
             adaptive[(row['search_id'], row['mode'])].append(row)
-    count = plot([row for row in rows if not row.get('search_id')], output)
+    fixed_rows = [row for row in rows if not row.get('search_id')]
+    for row in fixed_rows:
+        log = Path(row['log_path'])
+        if row['mode'] == 'pure_d' and log.is_file() and result_dir.resolve() in log.resolve().parents:
+            write_summary_csv(log.with_name('points.csv'), [row])
+    count = plot(fixed_rows, output)
     task_path = result_dir.parent / 'task.json'
     if task_path.is_file():
         task = json.loads(task_path.read_text(encoding='utf-8-sig'))
